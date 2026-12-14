@@ -337,7 +337,7 @@ export const api = {
   resetSpecialKiboAlarmSound: () => request<SpecialKiboAlarmSettings>('/api/special-kibo-alarm/sound', { method: 'DELETE' }),
   testSpecialKiboAlarmSound: () => post<{ ok: true }>('/api/special-kibo-alarm/test', {}),
   uiPreferences: () => request<import('./types').UiPreferencesResponse>('/api/ui-preferences', { cache: 'no-store' }),
-  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_coverage' | 'special_icon_model' | 'game_map_overlay_enabled' | 'player_cursor' | 'background_auto_mute'>>) =>
+  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_coverage' | 'special_icon_model' | 'recall_priority' | 'game_map_overlay_enabled' | 'player_cursor' | 'background_auto_mute'>>) =>
     post<import('./types').UiPreferencesResponse>('/api/ui-preferences', patch),
   kiboCursorCatalog: (refresh = false) =>
     request<import('./types').KiboCursorCatalog>(`/api/kibo-cursors/catalog${refresh ? '?refresh=1' : ''}`, { cache: 'no-store' }),

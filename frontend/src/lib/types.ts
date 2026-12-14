@@ -562,6 +562,7 @@ export interface UiPreferences {
   persistent_auto_refresh?: boolean
   persistent_coverage?: 'off' | '60m' | '90m'
   special_icon_model: 'existing' | 'experimental' | 'experimental_int8'
+  recall_priority?: boolean
   game_map_overlay_enabled?: boolean
   player_cursor?: string
   background_auto_mute?: boolean

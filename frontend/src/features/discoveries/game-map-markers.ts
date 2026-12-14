@@ -22,20 +22,40 @@ export function gameMapPoints(entries: EvidenceTarget[], mapId: string,
     const directionOnly = !target && layer === 'suspected' && typeof bearing === 'number' && Number.isFinite(bearing)
     const pos = target ?? (directionOnly ? origin : null)
     if (!pos) return []
-    return [{ key, pos, layer, item, kind, position: target,
+    const ocrDist = (item as { ocr_distance_m?: number | null }).ocr_distance_m
+    const isWorldFallback = (item as { classification?: string }).classification === 'world_buoy_fallback'
+    const rawUpm = (item as { units_per_meter?: number }).units_per_meter
+    const upm = typeof rawUpm === 'number' && Number.isFinite(rawUpm) && rawUpm > 0
+      ? rawUpm
+      : 3.2768
+    const searchRingSpec = isWorldFallback && typeof ocrDist === 'number' && Number.isFinite(ocrDist) && ocrDist > 0
+      ? { radiusUnits: ocrDist * upm, distanceM: Math.round(ocrDist) }
+      : null
+    return [{ key, pos, layer, item, kind, position: target, searchRingSpec,
       label: layerNames[layer] + (directionOnly ? ' · 观测点，方向 ' + Math.round(bearing!) + '°' : '')
+      + (searchRingSpec ? ' · 搜索圈约 ' + searchRingSpec.distanceM + 'm' : '')
       + ' · ' + (item.id ?? item.ref), bearing: directionOnly ? bearing : null }]
   })
 }
 
 export function gameMapMarkers(points: ReturnType<typeof gameMapPoints>, projection: Projection) {
   const [a, b, c, d, e, f] = projection
+  const scaleX = Math.hypot(a, b)
+  const scaleY = Math.hypot(d, e)
+  const validScale = Number.isFinite(scaleX) && Number.isFinite(scaleY) && scaleX > 0 && scaleY > 0
   return points.flatMap(point => {
     const [wx, wy] = point.pos
     const x = a * wx + b * wy + c
     const y = d * wx + e * wy + f
     if (!Number.isFinite(x) || !Number.isFinite(y) || x <= 0 || y <= 0 || x >= 1 || y >= 1) return []
-    return [{ ...point, x, y }]
+    const searchRing = point.searchRingSpec && validScale
+      ? {
+        rx: point.searchRingSpec.radiusUnits * scaleX,
+        ry: point.searchRingSpec.radiusUnits * scaleY,
+        distanceM: point.searchRingSpec.distanceM,
+      }
+      : null
+    return [{ ...point, x, y, searchRing }]
   })
 }
 

@@ -29,6 +29,7 @@ from src.map.egg_vanish import LiveEggVanishTracker
 logger = logging.getLogger(__name__)
 
 SCAN_INTERVAL_SECONDS = 0.40
+RECALL_SCAN_INTERVAL_SECONDS = 0.20
 FLUSH_INTERVAL_SECONDS = 4.0
 DEFAULT_POSE_ERROR_M = 8.0
 TRAIL_STEP_METERS = 5.0
@@ -69,6 +70,11 @@ class PersistentScanner:
         except Exception:
             self.radius_m = float(getattr(getattr(world, 'minimap', None), 'radius_m', 60.0) or 60.0)
         self._load_active_eggs = load_active_eggs
+        from src.perception.recall_policy import resolve_recall_priority
+        self._recall_priority = resolve_recall_priority(root=self.root)
+        self._scan_interval_s = (
+            RECALL_SCAN_INTERVAL_SECONDS if self._recall_priority else SCAN_INTERVAL_SECONDS
+        )
         self._last_scan = 0.0
         self._last_flush = 0.0
         self._last_visit_pos: tuple[float, float] | None = None
@@ -284,7 +290,7 @@ class PersistentScanner:
             except Exception:
                 logger.debug('Persistent scan refresh input unavailable', exc_info=True)
 
-        if now - self._last_scan < SCAN_INTERVAL_SECONDS:
+        if now - self._last_scan < self._scan_interval_s:
             return
         self._last_scan = now
         self._ensure_today()

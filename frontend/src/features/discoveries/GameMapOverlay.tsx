@@ -45,6 +45,16 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
   const { x, y, item, kind, layer, position, bearing } = marker
   const runId = item.evidence_run_id ?? item.run_id
   const range = item.ocr_distance_m ?? item.world_3d_range?.d_3d_m
+  const suspectReason = item.suspected_reason
+  const reasonLabel = item.classification === 'world_buoy_fallback'
+    ? '3D浮标兜底（见虚线搜索圈）'
+    : suspectReason === 'low_flicker'
+      ? '低闪烁疑似'
+      : suspectReason === 'single_frame_high_conf' || suspectReason === 'single_frame_egg_candidate'
+        ? '单帧高置信'
+        : suspectReason === 'cnn_borderline'
+          ? '边缘疑似'
+          : null
   const title = (layer === 'suspected' ? '疑似' : '') + (kind === 'eggs' ? layerNames.egg : layerNames.special)
   const seen = item.last_seen ?? item.first_seen
 
@@ -96,6 +106,10 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
         {typeof range === 'number' && Number.isFinite(range) && range > 0 && <>
           <dt className="map-discovery-tip-key">3D浮标</dt>
           <dd className="map-discovery-tip-val">约 {Math.round(range)}m</dd>
+        </>}
+        {reasonLabel && <>
+          <dt className="map-discovery-tip-key">来源</dt>
+          <dd className="map-discovery-tip-val">{reasonLabel}</dd>
         </>}
         <dt className="map-discovery-tip-key">观测</dt>
         <dd className="map-discovery-tip-val">{item.observations} 次{runId && ' · #' + runId.slice(0, 8)}</dd>
@@ -154,6 +168,14 @@ function MapContents({ mid, projection }: { mid: string; projection: Projection 
     try { localStorage.setItem(filterKey, JSON.stringify(value)) } catch { /* Session-only preference. */ }
   }
   return <>
+    {marks.map(marker => marker.searchRing ? <span key={marker.key + ':ring'} aria-hidden="true"
+      className={'game-map-search-ring ' + (marker.kind === 'eggs' ? 'egg' : 'special')}
+      style={{
+        left: marker.x * 100 + '%',
+        top: marker.y * 100 + '%',
+        width: marker.searchRing.rx * 200 + '%',
+        height: marker.searchRing.ry * 200 + '%',
+      }} /> : null)}
     {marks.map(marker => <button key={marker.key} type="button" data-game-hit aria-label={marker.label}
       title={marker.label} aria-expanded={marker.key === active?.key} className={'game-map-marker ' + marker.layer}
       style={{ left: marker.x * 100 + '%', top: marker.y * 100 + '%' }}

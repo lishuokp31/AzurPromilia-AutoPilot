@@ -44,6 +44,7 @@ import time
 import cv2
 import numpy as np
 
+from src.perception.recall_policy import resolve_recall_priority
 from src.perception.roi_channels import (
     ROI_SIZE, gold_mask, purple_mask, to_channels, white_mask,
 )
@@ -56,6 +57,7 @@ from src.perception.special_icon_cnn import (
 
 VERSION = "minimap-icon-v2"
 CLASSES = ("egg", "special_kibo", "other_icon", "background")
+EGG_INDEX = 0
 SPECIAL_INDEX = 1
 # 三尺度兜住提案中心偏移：验证集 (128) 17/19、(96) 18/19、(96,80) 19/19；
 # 运行时提案可能偏移，128 可覆盖偏心裁切，最终 (128,96,80) 作为默认。
@@ -63,7 +65,10 @@ SCALES = (128, 96, 80)
 TOP_CANDIDATES = 8
 REFINE_CANDIDATES = 2
 REFINE_TRIGGER_SPECIAL = .20
-# 提案中心可能偏移；只对最可能的 Top-2 候选做 ±6px 微移复核。
+RECALL_TOP_CANDIDATES = 16
+RECALL_REFINE_CANDIDATES = 4
+RECALL_REFINE_TRIGGER_SPECIAL = .15
+# 提案中心可能偏移；只对最可能的 Top 候选做 ±6px 微移复核。
 REFINEMENT_OFFSETS_PX = ((-6, -6), (-6, 0), (-6, 6), (0, -6),
                          (0, 6), (6, -6), (6, 0), (6, 6))
 
@@ -71,8 +76,15 @@ OBJECTNESS_THRESHOLD = .5
 NEGATIVE_PROBABILITY_THRESHOLD = .5
 SUSPECT_OBJECTNESS_THRESHOLD = .35
 SUSPECT_SPECIAL_THRESHOLD = .35
+RECALL_SUSPECT_OBJECTNESS_THRESHOLD = .25
+RECALL_SUSPECT_SPECIAL_THRESHOLD = .25
+RECALL_EGG_PROBABILITY_THRESHOLD = .55
 SLOW_FRAME_SECONDS = .2
 DEFAULT_MIN_INTERVAL_SECONDS = .5
+RECALL_SLOW_FRAME_SECONDS = .60
+RECALL_MIN_INTERVAL_SECONDS = .25
+THROTTLE_SLOW_STREAK = 3
+THROTTLE_RECOVERY_STREAK = 3
 
 _MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: dict[tuple, tuple] = {}
@@ -236,14 +248,38 @@ class MinimapIconV2Detector:
     CLASSES = CLASSES
 
     def __init__(self, model_path, *, device="CPU", scales=SCALES,
-                 max_candidates=TOP_CANDIDATES,
+                 max_candidates=None,
                  objectness_threshold=OBJECTNESS_THRESHOLD,
                  negative_probability_threshold=NEGATIVE_PROBABILITY_THRESHOLD,
-                 suspect_objectness_threshold=SUSPECT_OBJECTNESS_THRESHOLD,
-                 suspect_special_threshold=SUSPECT_SPECIAL_THRESHOLD,
-                 min_interval_seconds=DEFAULT_MIN_INTERVAL_SECONDS,
-                 slow_frame_seconds=SLOW_FRAME_SECONDS,
-                 precision="f32"):
+                 suspect_objectness_threshold=None,
+                 suspect_special_threshold=None,
+                 min_interval_seconds=None,
+                 slow_frame_seconds=None,
+                 precision="f32",
+                 recall_priority=None):
+        self.recall_priority = resolve_recall_priority(recall_priority)
+        if max_candidates is None:
+            max_candidates = RECALL_TOP_CANDIDATES if self.recall_priority else TOP_CANDIDATES
+        if suspect_objectness_threshold is None:
+            suspect_objectness_threshold = (
+                RECALL_SUSPECT_OBJECTNESS_THRESHOLD if self.recall_priority
+                else SUSPECT_OBJECTNESS_THRESHOLD
+            )
+        if suspect_special_threshold is None:
+            suspect_special_threshold = (
+                RECALL_SUSPECT_SPECIAL_THRESHOLD if self.recall_priority
+                else SUSPECT_SPECIAL_THRESHOLD
+            )
+        if min_interval_seconds is None:
+            min_interval_seconds = (
+                RECALL_MIN_INTERVAL_SECONDS if self.recall_priority
+                else DEFAULT_MIN_INTERVAL_SECONDS
+            )
+        if slow_frame_seconds is None:
+            slow_frame_seconds = (
+                RECALL_SLOW_FRAME_SECONDS if self.recall_priority
+                else SLOW_FRAME_SECONDS
+            )
         xml_path = Path(model_path)
         bin_path = xml_path.with_suffix(".bin")
         if not xml_path.is_file():
@@ -272,6 +308,11 @@ class MinimapIconV2Detector:
         self.negative_probability_threshold = float(negative_probability_threshold)
         self.suspect_objectness_threshold = float(suspect_objectness_threshold)
         self.suspect_special_threshold = float(suspect_special_threshold)
+        self.refine_candidates = RECALL_REFINE_CANDIDATES if self.recall_priority else REFINE_CANDIDATES
+        self.refine_trigger_special = (
+            RECALL_REFINE_TRIGGER_SPECIAL if self.recall_priority else REFINE_TRIGGER_SPECIAL
+        )
+        self.egg_probability_threshold = RECALL_EGG_PROBABILITY_THRESHOLD
         self.min_interval_seconds = float(min_interval_seconds)
         self.slow_frame_seconds = float(slow_frame_seconds)
         compiled, input_names, model_sha256, infer_lock = _load_shared_compiled_model(
@@ -282,9 +323,12 @@ class MinimapIconV2Detector:
         self._input_names = input_names
         self._output_names = ("objectness_logit", "class_logits", "offset")
         self.rejected = []
+        self.detected_eggs = []
         self.last_diagnostics = {}
         self._last_inference_at = None
         self._throttle_active = False
+        self._slow_streak = 0
+        self._fast_streak = 0
         self._last_frame_seconds = 0.0
 
     @property
@@ -323,8 +367,10 @@ class MinimapIconV2Detector:
 
     def detect(self, frame, *, world_visible=False):
         self.rejected = []
+        self.detected_eggs = []
         self.last_diagnostics = dict(version=self.VERSION, candidates=0, patches=0, accepted=0,
-                                     negative=0, suspected=0, throttled=False)
+                                     negative=0, suspected=0, detected_eggs=0, throttled=False,
+                                     recall_priority=self.recall_priority)
         self._last_frame_seconds = 0.0
         if not world_visible:
             return []
@@ -396,11 +442,14 @@ class MinimapIconV2Detector:
                            for group in grouped for item in group)
         refined_locations = []
         refinement_seconds = refinement_preprocess_seconds = 0.0
-        if not base_special:
+        if self.recall_priority or not base_special:
             candidates = [(index, proposals[index]) for index, group in enumerate(
-                grouped[:REFINE_CANDIDATES])
-                if group and max(item["special_probability"] for item in group)
-                >= REFINE_TRIGGER_SPECIAL]
+                grouped[:self.refine_candidates])
+                if group
+                and not any(item["objectness"] >= self.objectness_threshold
+                            and item["label"] == "special_kibo" for item in group)
+                and max(item["special_probability"] for item in group)
+                >= self.refine_trigger_special]
             if candidates:
                 refine_started = time.perf_counter()
                 refine_channels, refine_descriptors = [], []
@@ -431,12 +480,16 @@ class MinimapIconV2Detector:
                                      refinement_crops=len(refined_locations),
                                      refinement_inference_ms=round(refinement_seconds*1000., 2),
                                      refinement_preprocess_ms=round(refinement_preprocess_seconds*1000., 2))
-        found, suspected_raw, negative, rows = [], [], [], []
+        found, eggs_found, suspected_raw, negative, rows = [], [], [], [], []
         map_center, _ = minimap_icon_geometry(frame.shape[1], frame.shape[0])
         for proposal, group in zip(proposals, grouped):
             special_rows = [row for row in group
                             if row["objectness"] >= self.objectness_threshold
                             and row["label"] == "special_kibo"]
+            egg_rows = [row for row in group
+                        if row["objectness"] >= self.objectness_threshold
+                        and row["label"] == "egg"
+                        and row["probability"] >= self.egg_probability_threshold]
             base_group = [row for row in group if row["refined"] is None]
             is_negative = bool(base_group) and all(
                 row["objectness"] >= self.objectness_threshold
@@ -480,6 +533,16 @@ class MinimapIconV2Detector:
                     base_group[0])
                 negative.append((tuple(proposal["center"]), "cnn_v2",
                                  "cnn_v2_" + str(central_negative["label"])))
+                if self.recall_priority and egg_rows:
+                    best_egg = max(egg_rows, key=lambda item: (item["probability"], item["objectness"]))
+                    eggs_found.append((tuple(map(float, proposal["center"])),
+                                       float(best_egg["probability"]),
+                                       float(best_egg["objectness"])))
+            elif self.recall_priority and egg_rows:
+                best_egg = max(egg_rows, key=lambda item: (item["probability"], item["objectness"]))
+                eggs_found.append((tuple(map(float, proposal["center"])),
+                                   float(best_egg["probability"]),
+                                   float(best_egg["objectness"])))
             elif any(item["objectness"] >= self.suspect_objectness_threshold
                      and item["special_probability"] >= self.suspect_special_threshold
                      for item in group):
@@ -503,6 +566,12 @@ class MinimapIconV2Detector:
                     and all(math.dist(row["center"], other["center"]) > NMS_RADIUS_PX*scale
                             for other in suspected_selected)):
                 suspected_selected.append(row)
+        selected_eggs = []
+        for egg_center, egg_prob, egg_obj in sorted(eggs_found, key=lambda item: (item[1], item[2]), reverse=True):
+            if (all(math.dist(egg_center, icon.center) > NMS_RADIUS_PX*scale for icon in selected)
+                    and all(math.dist(egg_center, other[0]) > NMS_RADIUS_PX*scale for other in selected_eggs)):
+                selected_eggs.append((egg_center, egg_prob, egg_obj))
+        self.detected_eggs = selected_eggs
         self.rejected = [row for row in negative
                          if all(math.dist(row[0], icon.center) > NMS_RADIUS_PX*scale
                                 for icon in selected)]
@@ -510,15 +579,25 @@ class MinimapIconV2Detector:
         self._last_frame_seconds = self._last_inference_at - frame_started
         if (self._last_frame_seconds > self.slow_frame_seconds
                 and self.min_interval_seconds > 0):
-            self._throttle_active = True
+            self._slow_streak += 1
+            self._fast_streak = 0
+            if self._slow_streak >= THROTTLE_SLOW_STREAK:
+                self._throttle_active = True
+        else:
+            self._slow_streak = 0
+            self._fast_streak += 1
+            if self._throttle_active and self._fast_streak >= THROTTLE_RECOVERY_STREAK:
+                self._throttle_active = False
         self.last_diagnostics.update(
             accepted=len(selected), negative=len(self.rejected),
+            detected_eggs=len(self.detected_eggs),
             suspected=len(suspected_selected), suspected_specials=suspected_selected,
             proposals=rows, batch_size=len(locations),
             inference_ms=round((inference_seconds+refinement_seconds)*1000., 2),
             preprocess_ms=round((preprocess_seconds+refinement_preprocess_seconds)*1000., 2),
             frame_ms=round(self._last_frame_seconds*1000., 2),
             throttled=False, throttle_active=self._throttle_active,
+            recall_priority=self.recall_priority,
             objectness_threshold=self.objectness_threshold,
             suspect_objectness_threshold=self.suspect_objectness_threshold,
             suspect_special_threshold=self.suspect_special_threshold)
@@ -585,19 +664,25 @@ class MinimapIconV2Detector:
 
 
 _SHARED_V2_LOCK = threading.Lock()
-_SHARED_V2_CACHE: dict[tuple[str, str], MinimapIconV2Detector] = {}
+_SHARED_V2_CACHE: dict[tuple[str, str, bool | None], MinimapIconV2Detector] = {}
 
 
-def get_shared_v2_detector(model_path, *, precision: str = "f32") -> MinimapIconV2Detector:
+def get_shared_v2_detector(
+    model_path,
+    *,
+    precision: str = "f32",
+    recall_priority: bool | None = None,
+) -> MinimapIconV2Detector:
     """进程内共享编译好的 OpenVINO v2 模型实例，避免巡航与 3D 浮标重复加载权重。"""
     norm_path = str(Path(model_path).resolve())
     norm_prec = str(precision).strip().lower()
-    key = (norm_path, norm_prec)
+    norm_recall = None if recall_priority is None else bool(recall_priority)
+    key = (norm_path, norm_prec, norm_recall)
     with _SHARED_V2_LOCK:
         cached = _SHARED_V2_CACHE.get(key)
         if cached is not None:
             return cached
-        det = MinimapIconV2Detector(norm_path, precision=norm_prec)
+        det = MinimapIconV2Detector(norm_path, precision=norm_prec, recall_priority=norm_recall)
         _SHARED_V2_CACHE[key] = det
         return det
 
