@@ -569,6 +569,15 @@ body:has(> #root > .game-map-overlay) { background: transparent; }
 }
 .game-map-marker.egg { background: #352b14; color: #ffe099; }
 .game-map-marker.suspected { background: #282b2e; color: #fff4cd; }
+.game-map-search-ring {
+  position: absolute; pointer-events: none; transform: translate(-50%, -50%);
+  border-radius: 9999px; border: 2px dashed rgba(245, 158, 11, 0.78);
+  background: rgba(245, 158, 11, 0.06);
+}
+.game-map-search-ring.special {
+  border-color: rgba(192, 132, 252, 0.8);
+  background: rgba(192, 132, 252, 0.06);
+}
 .game-map-marker:hover { filter: brightness(1.2); z-index: 1; }
 .game-map-marker:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; z-index: 1; }
 .game-map-filters {

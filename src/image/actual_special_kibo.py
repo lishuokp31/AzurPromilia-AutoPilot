@@ -188,6 +188,7 @@ class ActualSpecialKiboDetector:
         self.cnn_enabled = False
         self.cnn_selected = False
         self.cnn_rejected = []
+        self.cnn_eggs = []
         self.cnn_diagnostics = {}
         requested = self._resolve_variant(variant, path, model_path)
         # 显式 False 或 legacy 选择可独立回退；不改变蛋识别设置。
@@ -250,7 +251,12 @@ class ActualSpecialKiboDetector:
             return False
         try:
             from src.perception.minimap_icon_v2 import get_shared_v2_detector
-            detector = get_shared_v2_detector(xml, precision="f32")
+            from src.perception.recall_policy import resolve_recall_priority
+            detector = get_shared_v2_detector(
+                xml,
+                precision="f32",
+                recall_priority=resolve_recall_priority(root=_variant_root(template_path)),
+            )
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_load_error",
@@ -288,7 +294,12 @@ class ActualSpecialKiboDetector:
             return False
         try:
             from src.perception.minimap_icon_v2 import get_shared_v2_detector
-            detector = get_shared_v2_detector(xml, precision="int8")
+            from src.perception.recall_policy import resolve_recall_priority
+            detector = get_shared_v2_detector(
+                xml,
+                precision="int8",
+                recall_priority=resolve_recall_priority(root=_variant_root(template_path)),
+            )
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_int8_load_error",
@@ -395,6 +406,7 @@ class ActualSpecialKiboDetector:
 
     def detect(self, frame, *, world_visible=False):
         self.cnn_rejected = []
+        self.cnn_eggs = []
         self.cnn_diagnostics = {}
         if self.cnn_selected:
             if not self.cnn_enabled:
@@ -402,6 +414,7 @@ class ActualSpecialKiboDetector:
             try:
                 icons = self._cnn.detect(frame, world_visible=world_visible)
                 self.cnn_rejected = list(self._cnn.rejected)
+                self.cnn_eggs = list(getattr(self._cnn, "detected_eggs", ()))
                 self.cnn_diagnostics = dict(self._cnn.last_diagnostics)
                 previous_state = self.cnn_status.get("state")
                 self.cnn_status.update(state="ready", effective=self._effective)

@@ -239,11 +239,15 @@ def unique_range_evidence(result, *, label, frame_id, captured_at, context, same
 class WorldRangeProbe:
     """一在途、无等待队列；用已有帧，只读局部OCR，不触发截图或输入。"""
     INTERVAL = 0.5
+    RECALL_INTERVAL = 0.30
     MAX_AGE = .75
 
-    def __init__(self, ocr, *, clock=time):
+    def __init__(self, ocr, *, clock=time, recall_priority=None):
         from src.autopilot.pipeline import LatestWorker
+        from src.perception.recall_policy import resolve_recall_priority
         self.ocr, self.clock = ocr, clock
+        self.recall_priority = resolve_recall_priority(recall_priority)
+        self.interval = self.RECALL_INTERVAL if self.recall_priority else self.INTERVAL
         self.worker = LatestWorker('optional-world-range')
         self.next_at = -math.inf
         self.closed = False
@@ -263,7 +267,7 @@ class WorldRangeProbe:
             return False
         context = tuple(str(source.get(key,'')) for key in ('run_id','route_id','map_id'))
         epoch = source.get('icon_epoch')
-        self.next_at = now+self.INTERVAL
+        self.next_at = now+self.interval
         if self.worker.submit(self._run, frame, identity, stamp, context, epoch, self._generation):
             self.stats['submitted'] += 1
             return True

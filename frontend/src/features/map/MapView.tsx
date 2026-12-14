@@ -1725,9 +1725,16 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         const ocrDist = (item as { ocr_distance_m?: number | null }).ocr_distance_m
         const isWorldFallback = (item as { classification?: string }).classification === 'world_buoy_fallback'
         const distText = typeof ocrDist === 'number' && Number.isFinite(ocrDist) && ocrDist > 0 ? `约 ${Math.round(ocrDist)}m` : ''
+        const suspectReason = (item as { suspected_reason?: string | null }).suspected_reason
         const suspectTag = isWorldFallback
-          ? '3D浮标兜底·玩家附近'
-          : !isLoc ? '未精确定位' : (item as { boss_suspect?: unknown }).boss_suspect ? '临近Boss待复核' : '疑似待复核'
+          ? (distText ? `3D浮标兜底 · ${distText}搜索圈` : '3D浮标兜底·玩家附近')
+          : suspectReason === 'low_flicker'
+            ? '低闪烁疑似·待复核'
+            : suspectReason === 'single_frame_high_conf' || suspectReason === 'single_frame_egg_candidate'
+              ? '单帧高置信·待复核'
+              : suspectReason === 'cnn_borderline'
+                ? '边缘疑似·待复核'
+                : !isLoc ? '未精确定位' : (item as { boss_suspect?: unknown }).boss_suspect ? '临近Boss待复核' : '疑似待复核'
         const accentColor = isUnknownFlash || isSuspected
           ? '#f59e0b'
           : key === 'eggs' ? color('eggs') : '#fb923c'
@@ -1927,7 +1934,21 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
               })
           })
         }
-        marker.addTo(selectedEgg && !layers.eggs ? g.eggThiefSelection : g[key])
+        const targetLayer = selectedEgg && !layers.eggs ? g.eggThiefSelection : g[key]
+        if (isWorldFallback && typeof ocrDist === 'number' && Number.isFinite(ocrDist) && ocrDist > 0 && geometry.units_per_meter > 0) {
+          L.circle(toLatLng(...pos), {
+            pane: 'discoveriesPane',
+            radius: ocrDist * geometry.units_per_meter,
+            color: key === 'eggs' ? '#f59e0b' : '#c084fc',
+            weight: 1.8,
+            dashArray: '6 5',
+            opacity: 0.75,
+            fillColor: key === 'eggs' ? '#f59e0b' : '#c084fc',
+            fillOpacity: 0.06,
+            interactive: false,
+          }).addTo(targetLayer)
+        }
+        marker.addTo(targetLayer)
       }
     }
     // 结果和未匹配到唯一发现组的勾选目标都使用独立实际点，多巢区域不整组高亮。

@@ -27,6 +27,8 @@ from src.image.detection_assets import write_image
 
 #: 两次小地图识别的最短间隔（非 force 调用）。
 CAPTURE_INTERVAL_SECONDS = .35
+#: 不漏报优先模式下的小地图识别最短间隔（高配机高频采样）。
+RECALL_CAPTURE_INTERVAL_SECONDS = .20
 #: 帧时间戳距今不超过该值，位姿才可作坐标锚点。
 VERIFIED_FRAME_AGE_SECONDS = .75
 #: 世界 3D 浮标复核的最短间隔。
@@ -113,9 +115,12 @@ class DiscoveryJournal:
 
     def __init__(self, *, detector, sightings, egg_path, map_id, units_per_meter, radius_m,
                  report, log, ocr, show_count, clock=time, snapshot_dir=None, boss_sites=None,
-                 fixed_catalog=None, live_snapshot_enabled=True, discover_m=None, max_range_m=None):
+                 fixed_catalog=None, live_snapshot_enabled=True, discover_m=None, max_range_m=None,
+                 recall_priority=None):
         from src.map.map_data import DEFAULT_DISCOVER_M, DEFAULT_FORGET_M
         from src.map.boss_sites import boss_sites as known_boss_sites
+        from src.perception.recall_policy import resolve_recall_priority
+        self.recall_priority = resolve_recall_priority(recall_priority)
         self.detector = detector
         # 固定 boss 点位黑名单：默认只有用户给的小 boss；任务会把可 TP 的 boss 一起传进来。
         self.boss_sites = list(boss_sites) if boss_sites is not None else known_boss_sites(map_id)
@@ -725,7 +730,8 @@ class DiscoveryJournal:
                         hit['last_t'] = now_ts
                         hit['count'] += 1
                     claimed_fbuf_ids.add(id(hit))
-                    if hit['emitted'] or not (dm <= 110 or hit['count'] >= 2):
+                    single_frame_max_m = 160 if self.recall_priority else 110
+                    if hit['emitted'] or not (dm <= single_frame_max_m or hit['count'] >= 2):
                         continue
                     hit['emitted'] = True
                     if pxy is None or len(pxy) != 2:
@@ -1152,7 +1158,8 @@ class DiscoveryJournal:
         ``pose_verified``：调用方认定该位姿可作坐标锚点；本方法再要求帧足够新鲜。
         """
         now = self._clock.perf_counter()
-        if not force and now-self._last_capture < CAPTURE_INTERVAL_SECONDS:
+        min_interval = RECALL_CAPTURE_INTERVAL_SECONDS if self.recall_priority else CAPTURE_INTERVAL_SECONDS
+        if not force and now-self._last_capture < min_interval:
             return
         if frame is None or getattr(frame, 'ndim', 0) != 3:
             return
@@ -1244,6 +1251,19 @@ class DiscoveryJournal:
                 continue
             candidates.append(icon)
         eggs = detect_egg_minimap(frame, world_visible=True)
+        self._v2_egg_high_conf_centers = set()
+        if self.recall_priority and cnn_selected:
+            v2_eggs = list(getattr(self.detector, 'cnn_eggs', ()) or ())
+            if v2_eggs:
+                eggs = list(eggs)
+                for item in v2_eggs:
+                    ec = tuple(map(float, item[0]))
+                    prob = float(item[1]) if len(item) > 1 else 0.0
+                    obj = float(item[2]) if len(item) > 2 else 0.0
+                    if prob >= 0.72:
+                        self._v2_egg_high_conf_centers.add(ec)
+                    if not any(math.dist(ec, self._shared_center(old)) <= 6*scale for old in eggs):
+                        eggs.append((ec, prob, obj))
         # 启用小地图模型（老 CNN / 新-fp32 / 新-int8）时，旧蛋模板/轮廓只作初筛提案，
         # 统一交由当前选中的模型批量复核（低置信进入候选弱信号，其余否决）。
         classify_fn = getattr(self.detector, 'classify_icon_centers', None) if cnn_selected else None
@@ -1311,6 +1331,9 @@ class DiscoveryJournal:
                 center = self._shared_center(egg)
                 if not any(math.dist(center, self._shared_center(old)) <= 6*scale for old in eggs):
                     eggs.append((tuple(center), 0., 0.) if self.shared_icon_tracking_enabled else egg)
+        self._low_flicker_special_centers = set()
+        self._low_flicker_egg_centers = set()
+        self._single_frame_egg_centers = set()
         shared_tracks = None
         if self.shared_icon_tracking_enabled:
             candidates, eggs, shared_tracks = self._shared_track(candidates, eggs, rejected, frame,
@@ -1320,6 +1343,23 @@ class DiscoveryJournal:
             self.record_eggs(eggs, frame, pose=pose, pose_error=pose_error,
                              pose_verified=verified, timestamp=stamp, capture_timestamp=frame_stamp,
                              run_id=run_id, route_id=route_id)
+            if self._low_flicker_egg_centers or self._single_frame_egg_centers:
+                for rec in reversed(self.eggs):
+                    if rec.get('last_seen') != stamp:
+                        continue
+                    rc = tuple(map(float, (rec.get('icon') or {}).get('center', ())))
+                    if len(rc) != 2:
+                        continue
+                    if any(math.dist(rc, pt) <= 4.0 * scale for pt in self._low_flicker_egg_centers):
+                        if not rec.get('world_buoy_confirmed'):
+                            rec['suspected'] = True
+                            rec['suspected_reason'] = 'low_flicker'
+                            self._egg_dirty = True
+                    elif any(math.dist(rc, pt) <= 4.0 * scale for pt in self._single_frame_egg_centers):
+                        if int(rec.get('observations') or 1) <= 1 and not rec.get('world_buoy_confirmed'):
+                            rec['suspected'] = True
+                            rec['suspected_reason'] = 'single_frame_egg_candidate'
+                            self._egg_dirty = True
         confirmed = False
         world_checked = False
         # 大世界浮标识别暂停使用；不为小地图类别背书，也不新增世界来源碎片。
@@ -1360,6 +1400,14 @@ class DiscoveryJournal:
                     if r.get('last_seen') == stamp and tuple((r.get('icon') or {}).get('center', ()))
                     == tuple(icon.center)), None)
                 if record is not None:
+                    if (self._low_flicker_special_centers
+                            and not record.get('world_buoy_confirmed')
+                            and any(math.dist(tuple(icon.center), pt) <= 4.0 * scale
+                                    for pt in self._low_flicker_special_centers)):
+                        record['suspected'] = True
+                        record['suspected_reason'] = 'low_flicker'
+                        if record.get('classification') in (None, 'special_kibo'):
+                            record['classification'] = 'special_kibo_suspected'
                     self._queue_binding('special', record, frame_id=frame_id, captured_at=frame_stamp,
                         run_id=run_id, route_id=route_id, frame_size=[frame.shape[1], frame.shape[0]],
                         center=icon.center, observation_time=stamp,
@@ -1580,10 +1628,16 @@ class DiscoveryJournal:
         for index, icon in enumerate(result.specials):
             entry = evidence[index] if index < len(evidence) else {}
             if (entry.get('flicker_evidence') or {}).get('static_no_flicker'):
-                self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_suppressed'] = (
-                    int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_suppressed', 0)) + 1
-                )
-                continue
+                if self.recall_priority:
+                    self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_downgraded'] = (
+                        int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_downgraded', 0)) + 1
+                    )
+                    self._low_flicker_special_centers.add(tuple(map(float, icon.center)))
+                else:
+                    self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_suppressed'] = (
+                        int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_suppressed', 0)) + 1
+                    )
+                    continue
             key = entry.get('track_id')
             track = state.bearings.get(key) if key is not None else None
             if track is None:
@@ -1600,11 +1654,70 @@ class DiscoveryJournal:
         for index, egg_item in enumerate(result.eggs):
             e_entry = egg_evidence[index] if index < len(egg_evidence) else {}
             if (e_entry.get('flicker_evidence') or {}).get('static_no_flicker'):
-                self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_egg_suppressed'] = (
-                    int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_egg_suppressed', 0)) + 1
-                )
-                continue
+                if self.recall_priority:
+                    self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_egg_downgraded'] = (
+                        int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_egg_downgraded', 0)) + 1
+                    )
+                    self._low_flicker_egg_centers.add(tuple(map(float, self._shared_center(egg_item))))
+                else:
+                    self.report.setdefault('shared_icon_tracking', {})['static_no_flicker_egg_suppressed'] = (
+                        int(self.report.get('shared_icon_tracking', {}).get('static_no_flicker_egg_suppressed', 0)) + 1
+                    )
+                    continue
             kept_eggs.append(egg_item)
+        # 不漏报优先：单帧高置信度目标或落入已知固定蛋池容差的单帧蛋不再静默丢在 pending 里，
+        # 直接以疑似/单帧条目保留并带截图，后续帧确认后自然合并升级。
+        if self.recall_priority:
+            sf_buf = getattr(self, '_single_frame_recall_buf', None)
+            if sf_buf is None:
+                sf_buf = self._single_frame_recall_buf = []
+            sf_buf[:] = [b for b in sf_buf if stamp - b['t'] <= 2.5]
+            egg_catalog_sites = (self.fixed_catalog.get('eggs') or ()) if isinstance(self.fixed_catalog, dict) else ()
+            for entry in result.diagnostics.get('pending', []):
+                p_label = entry.get('label')
+                p_center = tuple(map(float, entry['center']))
+                if any(b['label'] == p_label and math.dist(p_center, b['center']) <= 22.0 for b in sf_buf):
+                    continue
+                if p_label == 'special' and self.sightings is not None:
+                    icon = next((item for item in candidates if tuple(item.center) == p_center), None)
+                    if icon is not None and float(getattr(icon, 'confidence', 0.0) or 0.0) >= 0.72:
+                        sf_buf.append(dict(label='special', center=p_center, t=stamp))
+                        try:
+                            self.sightings.observe([icon], frame, pose=pose, pose_error=pose_error,
+                                                   pose_verified=verified, timestamp=stamp,
+                                                   world_visible=True, confirmed=False, persist=False)
+                            for rec in reversed(getattr(self.sightings, 'records', ())):
+                                if (rec.get('last_seen') == stamp
+                                        and tuple((rec.get('icon') or {}).get('center', ())) == tuple(icon.center)):
+                                    rec['classification'] = 'special_kibo_suspected'
+                                    rec['suspected'] = True
+                                    rec['suspected_reason'] = 'single_frame_high_conf'
+                                    break
+                        except Exception:
+                            pass
+                elif p_label == 'egg':
+                    egg_item = next((item for item in eggs if tuple(map(float, self._shared_center(item))) == p_center), None)
+                    if egg_item is None:
+                        continue
+                    is_v2_high = any(math.dist(p_center, pt) <= 6.0 for pt in getattr(self, '_v2_egg_high_conf_centers', ()))
+                    near_fixed_egg = False
+                    if not is_v2_high and pose is not None and len(pose) == 2 and egg_catalog_sites and radius > 0:
+                        dx_px, dy_px = p_center[0] - map_center[0], p_center[1] - map_center[1]
+                        dist_px = math.hypot(dx_px, dy_px)
+                        if dist_px > 1.0:
+                            est_m = min(float(self.radius_m), dist_px / float(radius) * float(self.radius_m))
+                            est_x = float(pose[0]) + (dx_px / dist_px) * est_m * float(self.units)
+                            est_y = float(pose[1]) + (-dy_px / dist_px) * est_m * float(self.units)
+                            for site in egg_catalog_sites:
+                                spos = site.get('position') if isinstance(site, dict) else None
+                                if isinstance(spos, (list, tuple)) and len(spos) == 2:
+                                    if math.hypot(est_x - float(spos[0]), est_y - float(spos[1])) <= 35.0 * float(self.units):
+                                        near_fixed_egg = True
+                                        break
+                    if is_v2_high or near_fixed_egg:
+                        sf_buf.append(dict(label='egg', center=p_center, t=stamp))
+                        self._single_frame_egg_centers.add(p_center)
+                        kept_eggs.append(egg_item)
         # 低置信度特殊奇波候选（CNN 处于疑似区间）：
         # 必须满足：同位置 >=2 次观测（0.3s~4.0s）、局部确有紫色图标像素（过滤纯金白奇波蛋闪光）、
         # 且当前帧及近 4s 内同方位/同位置无已识别奇波蛋，才记为疑似特殊奇波。
@@ -1653,7 +1766,8 @@ class DiscoveryJournal:
                 if roi0.size == 0:
                     return False
                 hsv0 = _cv2.cvtColor(roi0, _cv2.COLOR_BGR2HSV)
-                return int(_purple_mask(roi0, hsv0).sum()) >= 12
+                min_purple = 6 if self.recall_priority else 12
+                return int(_purple_mask(roi0, hsv0).sum()) >= min_purple
             except Exception:
                 return False
         suspected_cnn = (getattr(self.detector, 'cnn_diagnostics', None) or {}).get('suspected_specials') or ()
@@ -1704,7 +1818,12 @@ class DiscoveryJournal:
                     hit['last_t'] = stamp
                     hit['count'] += 1
                     hit['max_conf'] = max(hit['max_conf'], float(cand.get('confidence', 0.0)))
-                if not hit['emitted'] and hit['count'] >= 3 and (stamp - hit['first_t']) >= 0.55:
+                should_emit_suspected = (
+                    (hit['max_conf'] >= 0.48 or (hit['count'] >= 2 and (stamp - hit['first_t']) >= 0.25))
+                    if self.recall_priority
+                    else (hit['count'] >= 3 and (stamp - hit['first_t']) >= 0.55)
+                )
+                if not hit['emitted'] and should_emit_suspected:
                     hit['emitted'] = True
                     emitted_suspected_centers.append(sc)
                     try:

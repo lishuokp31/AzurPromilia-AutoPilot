@@ -28,6 +28,7 @@ def _defaults():
                 farm_yolo_special_buoy=True,
                 seen_int8_default_notice=False,
                 seen_farm_yolo_notice=False,
+                recall_priority=True,
                 game_map_overlay_enabled=False,
                 player_cursor='default',
                 background_auto_mute=False)
@@ -53,7 +54,9 @@ def _validated(value):
     if result['persistent_coverage'] not in ('off', '60m', '90m'):
         raise PreferencesError('常驻覆盖范围偏好无效，原文件保持不变。')
     if type(result['game_map_overlay_enabled']) is not bool:
-        raise PreferencesError('????????????????????????')
+        raise PreferencesError('游戏大地图叠加偏好必须是布尔值，原文件保持不变。')
+    if type(result['recall_priority']) is not bool:
+        raise PreferencesError('不漏报优先偏好必须是布尔值，原文件保持不变。')
     if type(result['background_auto_mute']) is not bool:
         raise PreferencesError('后台自动静音偏好必须是布尔值，原文件保持不变。')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
@@ -136,10 +139,10 @@ class UiPreferences:
             'last_map_id', 'persistent_coordinates', 'persistent_scan',
             'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model',
             'patrol_yolo_special_buoy', 'farm_yolo_special_buoy',
-            'seen_int8_default_notice', 'seen_farm_yolo_notice',
+            'seen_int8_default_notice', 'seen_farm_yolo_notice', 'recall_priority',
             'game_map_overlay_enabled', 'player_cursor', 'background_auto_mute',
         }:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、不漏报优先、提示状态、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
             updated = _validated({**stored, **self._override, **patch})
