@@ -33,13 +33,22 @@ def fast_bigmap(frame):
 
     本函数只是**加速判据**，权威判据是左上角 OCR（见 ``src.tasks.screen_state``）。
     两个采样点在实机 400 帧与 25 个历史大图帧上均 100% 命中羊皮纸色，
-    从未被遮挡；世界帧则恒不命中。
+    从未被遮挡；世界帧则恒不命中。支持 1080p / 1440p / 4K 等 16:9 分辨率按比例采样。
     """
-    if frame is None or frame.shape != (1080, 1920, 3) or frame.dtype != np.uint8:
+    if frame is None or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         return False
-    return all(np.all(np.abs(frame[y, x].astype(np.int16) - np.array(rgb[::-1])) <= 15)
-               for x, y, rgb in ((1860, 625, (239, 227, 198)),
-                                  (1850, 723, (242, 228, 195))))
+    h, w = frame.shape[:2]
+    if w < 640 or h < 360:
+        return False
+    return all(
+        np.all(np.abs(
+            frame[min(h - 1, int(round(y * h / 1080.0))),
+                  min(w - 1, int(round(x * w / 1920.0)))].astype(np.int16)
+            - np.array(rgb[::-1])
+        ) <= 15)
+        for x, y, rgb in ((1860, 625, (239, 227, 198)),
+                          (1850, 723, (242, 228, 195)))
+    )
 
 
 def arrival_heading(frame, center):

@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from typing import Callable
 
 import cv2
@@ -53,22 +55,100 @@ class PlayerLocation:
 class BigMapRegistrar:
     """大地图配准器：SIFT 特征匹配当前大地图画面与底图，解仿射变换。"""
 
-    def __init__(self, base_image: np.ndarray, *, max_features: int = 6000):
+    def __init__(self, base_image: np.ndarray, *, max_features: int = 6000,
+                 probe_nfeatures: int | None = None, keep_base_image: bool = True):
         """Args:
             base_image: 底图（任意分辨率，内部统一到 1920 系）。
-            max_features: SIFT 保留的特征上限，放大视图需要更密集的底图特征。
+            max_features: SIFT 保留的底图特征上限，放大视图需要更密集的底图特征。
+            probe_nfeatures: 可选探测帧 SIFT 特征上限（覆盖层等低延迟场景可设 1500）。
+            keep_base_image: 是否保留 1920x1920 底图副本（仅特征匹配不需要保留）。
         """
         height, width = base_image.shape[:2]
-        self.base_1920 = cv2.resize(base_image, (1920, 1920), interpolation=cv2.INTER_AREA)
+        base_1920 = cv2.resize(base_image, (1920, 1920), interpolation=cv2.INTER_AREA)
+        self.base_1920 = base_1920 if keep_base_image else None
         self.base_h1920 = height
-        self._sift = cv2.SIFT_create(nfeatures=max_features)
+        self._sift = cv2.SIFT_create(nfeatures=int(max_features))
+        self._probe_sift = (cv2.SIFT_create(nfeatures=int(probe_nfeatures))
+                            if probe_nfeatures else self._sift)
         self._kp_base, self._desc_base = self._sift.detectAndCompute(
-            cv2.cvtColor(self.base_1920, cv2.COLOR_BGR2GRAY), None)
+            cv2.cvtColor(base_1920, cv2.COLOR_BGR2GRAY), None)
+        self._kp_base_pts = (np.float32([kp.pt for kp in self._kp_base]).reshape(-1, 2)
+                             if self._kp_base else np.empty((0, 2), dtype=np.float32))
         self._bf = cv2.BFMatcher()
         self.last_M: np.ndarray | None = None
         self.last_inliers: int = 0
         self.last_inlier_span = (0., 0.)
         self.last_residual_world: float | None = None
+
+    @classmethod
+    def from_features(cls, kp_pts: np.ndarray, desc_base: np.ndarray, *,
+                      base_h1920: int = 1920, probe_nfeatures: int = 1500) -> "BigMapRegistrar":
+        """从预提取的 (kp_pts, desc_base) 轻量构造配准器（仅占 ~3MB 内存，不保留底图）。"""
+        obj = cls.__new__(cls)
+        obj.base_1920 = None
+        obj.base_h1920 = int(base_h1920)
+        obj._sift = cv2.SIFT_create(nfeatures=int(probe_nfeatures))
+        obj._probe_sift = obj._sift
+        obj._kp_base = None
+        obj._kp_base_pts = np.ascontiguousarray(kp_pts, dtype=np.float32).reshape(-1, 2)
+        obj._desc_base = np.ascontiguousarray(desc_base, dtype=np.float32)
+        obj._bf = cv2.BFMatcher()
+        obj.last_M = None
+        obj.last_inliers = 0
+        obj.last_inlier_span = (0., 0.)
+        obj.last_residual_world = None
+        return obj
+
+    @classmethod
+    def from_image_or_cache(cls, image_path: Path, cache_path: Path | None = None, *,
+                            max_features: int = 6000, probe_nfeatures: int = 1500) -> "BigMapRegistrar":
+        """优先从 .npz 特征缓存秒载，缓存缺失或底图变更时解码一次并写回缓存。"""
+        image_path = Path(image_path)
+        st = image_path.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        file_size = int(st.st_size)
+        max_features = int(max_features)
+
+        if cache_path is not None and cache_path.is_file():
+            try:
+                with np.load(cache_path, allow_pickle=False) as data:
+                    if (int(data["version"]) == 2
+                            and int(data["mtime_ns"]) == mtime_ns
+                            and int(data["file_size"]) == file_size
+                            and int(data["max_features"]) == max_features):
+                        return cls.from_features(
+                            data["kp_pts"],
+                            data["desc"],
+                            base_h1920=int(data["base_h1920"]),
+                            probe_nfeatures=probe_nfeatures,
+                        )
+            except Exception:
+                pass
+
+        from PIL import Image
+        with Image.open(image_path) as image:
+            image.thumbnail((1920, 1920), Image.Resampling.BOX)
+            base = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+        reg = cls(base, max_features=max_features, probe_nfeatures=probe_nfeatures, keep_base_image=False)
+        reg._kp_base = None  # 释放 KeyPoint 对象列表，只留紧凑 float32 数组
+        if cache_path is not None and reg._desc_base is not None and len(reg._kp_base_pts) > 0:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.tmp.npz")
+                np.savez(
+                    tmp,
+                    version=np.int32(2),
+                    mtime_ns=np.int64(mtime_ns),
+                    file_size=np.int64(file_size),
+                    max_features=np.int32(max_features),
+                    base_h1920=np.int32(reg.base_h1920),
+                    kp_pts=reg._kp_base_pts,
+                    desc=reg._desc_base,
+                )
+                os.replace(tmp, cache_path)
+            except Exception:
+                pass
+        return reg
 
     def locate_player(self, frame: np.ndarray,
                       detector: Callable[[np.ndarray], PlayerMarkerDetection] | None = None) -> PlayerLocation:
@@ -180,15 +260,15 @@ class BigMapRegistrar:
         self.last_inlier_span = (0., 0.)
         self.last_residual_world = None
         gray = cv2.cvtColor(bigmap_frame, cv2.COLOR_BGR2GRAY)
-        kp_f, desc_f = self._sift.detectAndCompute(gray, None)
-        if desc_f is None or self._desc_base is None:
+        kp_f, desc_f = self._probe_sift.detectAndCompute(gray, None)
+        if desc_f is None or self._desc_base is None or len(self._kp_base_pts) == 0:
             return None
         matches = self._bf.knnMatch(desc_f, self._desc_base, k=2)
         good = [pair[0] for pair in matches if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance]
         if len(good) < 8:
             return None
         src = np.float32([kp_f[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-        dst = np.float32([self._kp_base[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+        dst = self._kp_base_pts[[m.trainIdx for m in good]].reshape(-1, 1, 2)
         M, mask = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
                                               ransacReprojThreshold=10, maxIters=5000)
         if M is None or mask is None:

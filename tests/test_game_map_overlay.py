@@ -248,3 +248,57 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(len(state['calls']), 3)
         self.assertTrue(state['calls'][0][5] & win32con.SWP_NOOWNERZORDER)
         self.assertEqual(state['calls'][2][1:5], (0, 0, 3840, 2160))
+
+    def test_fast_bigmap_supports_1080p_and_4k_resolutions(self):
+        from src.map.patrol_motion import fast_bigmap
+
+        f1080 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        self.assertFalse(fast_bigmap(f1080))
+        f1080[625, 1860] = (198, 227, 239)
+        f1080[723, 1850] = (195, 228, 242)
+        self.assertTrue(fast_bigmap(f1080))
+
+        f4k = np.zeros((2160, 3840, 3), dtype=np.uint8)
+        self.assertFalse(fast_bigmap(f4k))
+        f4k[1250, 3720] = (198, 227, 239)
+        f4k[1446, 3700] = (195, 228, 242)
+        self.assertTrue(fast_bigmap(f4k))
+
+    def test_registrar_disk_cache_avoids_png_redecode_and_retains_all_maps(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            maps = root / 'assets/map'
+            maps.mkdir(parents=True)
+            for idx, name in enumerate(('island', 'forest')):
+                rng = np.random.default_rng(100 + idx)
+                base = np.full((1920, 1920, 3), 230, dtype=np.uint8)
+                for _ in range(3000):
+                    xy = tuple(map(int, rng.integers(0, 1920, 2)))
+                    color = tuple(map(int, rng.integers(0, 200, 3)))
+                    cv2.circle(base, xy, int(rng.integers(2, 15)), color, -1)
+                cv2.imencode('.png', base)[1].tofile(str(maps / f'{name}.png'))
+                (maps / f'{name}.json').write_text(json.dumps(dict(
+                    name=name, world_size=[8192, 8192],
+                    boundary=[[-4096, -4096], [4096, -4096], [4096, 4096], [-4096, 4096]],
+                    base_image=f'{name}.png',
+                )))
+
+            reg1 = MapRegistration(root)
+            with patch.object(reg1.ocr, 'try_ocr_with_status', return_value=([], 'unavailable')):
+                # Unmatched frame walks both maps; both lightweight registrars stay cached.
+                self.assertIsNone(reg1.locate(np.zeros((2160, 3840, 3), dtype=np.uint8)))
+            self.assertEqual(set(reg1.registrars.keys()), {'island', 'forest'})
+            for r in reg1.registrars.values():
+                self.assertIsNone(r.base_1920)
+            self.assertTrue((root / 'data/cache/bigmap_sift/island.npz').is_file())
+            self.assertTrue((root / 'data/cache/bigmap_sift/forest.npz').is_file())
+
+            # A fresh MapRegistration loads from .npz cache without opening PNGs.
+            reg2 = MapRegistration(root)
+            with patch('PIL.Image.open', side_effect=AssertionError('should not decode PNG when cache is warm')), \
+                 patch.object(reg2.ocr, 'try_ocr_with_status', return_value=([], 'unavailable')):
+                island_img = cv2.imdecode(np.fromfile(str(maps / 'island.png'), dtype=np.uint8), cv2.IMREAD_COLOR)
+                frame_4k = cv2.resize(island_img[520:1060, 430:1390], (3840, 2160))
+                res = reg2.locate(frame_4k)
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], 'island')

@@ -36,12 +36,16 @@ def update_map_view(previous, hwnd, bounds, match, stamp, now, map_visible):
 
 
 class MapRegistration:
+    _MAX_PROBE_WIDTH = 686
+
     def __init__(self, root):
         import cv2
         from src.map.map_data import MapRegistry
         from src.tasks.screen_state import ScreenClassifier
         from src.core.ocr import get_ocr_engine
-        self.maps = MapRegistry(Path(root) / 'assets/map')
+        self.root = Path(root)
+        self.cache_dir = self.root / 'data/cache/bigmap_sift'
+        self.maps = MapRegistry(self.root / 'assets/map')
         self.classifier = ScreenClassifier()
         self.ocr = get_ocr_engine()
         self.registrars = {}
@@ -52,16 +56,18 @@ class MapRegistration:
         self.cv = cv2
 
     def _registrar(self, world):
-        from PIL import Image
-        import numpy as np
         from src.map.bigmap_registrar import BigMapRegistrar
 
         mid = world.source_path.stem
         if mid not in self.registrars:
-            with Image.open(world.base_image_path) as image:
-                image.thumbnail((1920, 1920), Image.Resampling.BOX)
-                base = self.cv.cvtColor(np.asarray(image.convert('RGB')), self.cv.COLOR_RGB2BGR)
-            self.registrars[mid] = BigMapRegistrar(base, max_features=15000)
+            # Lightweight feature-only registrar backed by .npz cache:
+            # retains all maps without keeping base images or thrashing 8192px PNG decodes.
+            self.registrars[mid] = BigMapRegistrar.from_image_or_cache(
+                world.base_image_path,
+                self.cache_dir / f'{mid}.npz',
+                max_features=15000,
+                probe_nfeatures=1500,
+            )
         return self.registrars[mid]
 
     def locate(self, frame):
@@ -93,7 +99,12 @@ class MapRegistration:
         # Exclude the HUD/minimap and side panels. Matches must span the map canvas.
         x, y = width // 7, height // 6
         roi = frame[y:height-y, x:width-x]
-        probe = cv.resize(roi, (max(1, roi.shape[1]//2), max(1, roi.shape[0]//2)), interpolation=cv.INTER_AREA)
+        scale = min(0.5, self._MAX_PROBE_WIDTH / max(1, roi.shape[1]))
+        probe = cv.resize(
+            roi,
+            (max(1, int(round(roi.shape[1] * scale))), max(1, int(round(roi.shape[0] * scale)))),
+            interpolation=cv.INTER_AREA,
+        )
         thumb = cv.resize(probe, (96, 54), interpolation=cv.INTER_AREA)
         if (self.match is not None and np.array_equal(self.thumbnail, thumb)
                 and (not name_hint or self.previous_map == name_hint)):
@@ -191,16 +202,25 @@ class GameMapOverlay:
         from skibo.game_map_window import run_window
         from src.core.wgc_capture import WgcCapture
 
-        # The overlay samples slowly. Drop intermediate capture callbacks before
-        # copying full-size BGRA frames, independently of recognition/control.
-        capture_factory = partial(WgcCapture, min_frame_interval=.20)
+        # Keep capture frame interval aligned with the fast overlay poll cadence.
+        capture_factory = partial(WgcCapture, min_frame_interval=.12)
         source = ManualWindowSource(capture_factory=capture_factory)
         registration = None
         last_window_start = -math.inf
+
+        def ensure_window(reason: str) -> None:
+            nonlocal last_window_start
+            if ((self.window is None or not self.window.is_alive())
+                    and time.monotonic() - last_window_start > 30):
+                last_window_start = time.monotonic()
+                log.info('Game map overlay starting WebView2 window (%s)', reason)
+                self.window = threading.Thread(target=run_window, args=(self,), name='game-map-window', daemon=True)
+                self.window.start()
+
         try:
             while not self.stopped.is_set():
-                interval = .5 if source.capture else 1.0
-                if self.stopped.wait(.24 if self.current else interval):
+                interval = .25 if source.capture else .5
+                if self.stopped.wait(.16 if self.current else interval):
                     break
                 try:
                     busy = False
@@ -228,6 +248,9 @@ class GameMapOverlay:
                         if source.invalid:
                             source = ManualWindowSource(capture_factory=capture_factory)
                         continue
+                    # Pre-warm hidden WebView2 window while the game is in foreground so
+                    # opening the map does not pay Chromium cold-start latency.
+                    ensure_window('prewarm')
                     frame, stamp = self._read_frame(source, target)
                     if frame is None or stamp is None:
                         now = time.perf_counter()
@@ -245,13 +268,7 @@ class GameMapOverlay:
                                                    time.perf_counter(), registration.map_visible)
                     if not self.current:
                         continue
-                    if ((self.window is None or not self.window.is_alive())
-                            and time.monotonic() - last_window_start > 30):
-                        last_window_start = time.monotonic()
-                        log.info('Game map overlay matched map=%s bounds=%s, starting overlay window',
-                                 self.current.map_id, self.current.bounds)
-                        self.window = threading.Thread(target=run_window, args=(self,), name='game-map-window', daemon=True)
-                        self.window.start()
+                    ensure_window(f'matched map={self.current.map_id} bounds={self.current.bounds}')
                 except Exception:
                     self._missing_since = None
                     self.current = None
